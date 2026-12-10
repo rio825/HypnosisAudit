@@ -1,26 +1,21 @@
 --[=[
     Hypnosis Rework - Internal Audit Test Script
-    Load this AFTER the patched script to verify premium features work
+    Run AFTER the main script. Checks premium status via _G.Hypnosis.
 ]=]--
 
-print("[AUDIT] Starting premium feature verification...")
+print("[AUDIT] Starting premium verification...")
 
--- Wait for Hypnosis to load
-task.wait(1)
-
-if _G.Hypnosis and _G.Hypnosis.IsPremium then
-    print("[AUDIT] ✓ IsPremium = true")
-else
-    print("[AUDIT] ✗ IsPremium = false or Hypnosis not loaded")
+local H = _G.Hypnosis
+if not H then
+    print("[AUDIT] [FAIL] _G.Hypnosis not found - run the main HypnosisAudit.lua loadstring first")
+    return
 end
 
-if _G.VD_IsPremium then
-    print("[AUDIT] ✓ _G.VD_IsPremium = true")
-else
-    print("[AUDIT] ✗ _G.VD_IsPremium = false")
-end
+print("[AUDIT] IsPremium =", tostring(H.IsPremium))
+print("[AUDIT] _G.VD_IsPremium =", tostring(_G.VD_IsPremium))
+print("[AUDIT] SubscriptionStatus =", tostring(H.SubscriptionStatus))
+print("[AUDIT] ActiveLicense =", tostring(H.ActiveLicense))
 
--- Check premium feature keys
 local premiumKeys = {
     "Riot Shield_Enabled",
     "Riot Shield_Enhanced Steering",
@@ -29,39 +24,33 @@ local premiumKeys = {
     "Abysswalker_Auto Dodge",
     "Veil_Enabled",
     "Veil_Spear Silent Aim",
-    "Vault Settings_Enabled",
     "Vault Settings_Always Vault",
     "Vault Settings_Never Block",
     "GUI Changer_Enabled",
     "GUI Changer_HUD Scale",
 }
 
-print("
-[AUDIT] Checking IsFeatureAllowed for premium keys:")
-for _, key in ipairs(premiumKeys) do
-    local allowed = _G.Hypnosis and _G.Hypnosis.IsFeatureAllowed and _G.Hypnosis.IsFeatureAllowed(key)
-    local status = allowed and "✓ ALLOWED" or "✗ BLOCKED"
-    print(string.format("  %-45s %s", key, status))
+if type(H.IsFeatureAllowed) == "function" then
+    print("[AUDIT] Checking IsFeatureAllowed:")
+    for _, key in ipairs(premiumKeys) do
+        local ok, allowed = pcall(H.IsFeatureAllowed, key)
+        print("  " .. key .. " -> " .. (ok and tostring(allowed) or "ERROR"))
+    end
+else
+    print("[AUDIT] [WARN] IsFeatureAllowed not found on Hypnosis table")
 end
 
--- Test setting a premium feature
-print("
-[AUDIT] Testing RegisterSetting with premium feature...")
-if _G.Hypnosis and _G.Hypnosis.Settings then
-    _G.Hypnosis.Settings["Riot Shield_Enabled"] = true
-    _G.Hypnosis.Settings["Abysswalker_Enabled"] = true
-    _G.Hypnosis.Settings["Veil_Enabled"] = true
-    _G.Hypnosis.Settings["Vault Settings_Enabled"] = true
-    print("[AUDIT] ✓ Premium settings applied")
-    
-    print("
-[AUDIT] Current premium settings:")
-    for k, v in pairs(_G.Hypnosis.Settings) do
-        if tostring(k):find("Riot Shield") or tostring(k):find("Abysswalker") or tostring(k):find("Veil") or tostring(k):find("Vault") or tostring(k):find("GUI Changer") then
-            print(string.format("  %-45s = %s", tostring(k), tostring(v)))
+if type(H.Settings) == "table" then
+    print("[AUDIT] Enabling premium settings...")
+    for _, key in ipairs(premiumKeys) do
+        H.Settings[key] = true
+        if type(H.Setters) == "table" and type(H.Setters[key]) == "function" then
+            pcall(H.Setters[key], true)
         end
     end
+    print("[AUDIT] [OK] Premium settings applied")
+else
+    print("[AUDIT] [WARN] Hypnosis.Settings table not found")
 end
 
-print("
-[AUDIT] Verification complete!")
+print("[AUDIT] Verification complete!")
