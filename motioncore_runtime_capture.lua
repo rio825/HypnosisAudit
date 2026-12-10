@@ -102,7 +102,7 @@ local function installHook(name, targetFn)
     local replacement = function(chunk, ...)
         if inHook or origFn == nil then return targetFn(chunk, ...) end
         inHook = true
-        local ok, fn, err2 = pcall(function()
+        local ok, fn, err2 = pcall(function(...)
             local rest = {...}
             local restN = select("#", ...)
             if type(chunk) == "string" then
