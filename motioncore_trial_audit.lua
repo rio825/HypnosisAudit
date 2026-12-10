@@ -2,16 +2,17 @@
     MOTION CORE - TRIAL AUDIT LAUNCHER (pemilik script / internal audit)
     Tujuan:
       1) Menjalankan trial.lua ASLI persis seperti rilis (tanpa modifikasi payload).
-      2) Memantau perilaku Trial / Time Trial / Auto Walk secara PASIF:
-         - mencatat perubahan Humanoid.WalkSpeed / JumpPower
-         - mencatat Humanoid.MoveDirection & status Died/Jumping/Freefall
-         - mencatat panggilan HttpGet/HttpPost (URL saja, tanpa body sensitif)
-         - mencatat Instance.new (class saja)
-         - timer sesi trial (detik sejak launcher jalan)
-      3) TIDAK me-hook loadstring/load/buffer.fromstring (penyebab stack overflow).
-      4) TIDAK menulis ke getgenv()/_G (readonly di executor ini).
+      2) TIDAK me-hook loadstring/load/buffer.fromstring (penyebab stack overflow).
+      2b) TIDAK me-hook Instance.new / HttpGet / HttpPost (v1 audit launcher):
+          hookfunction di Instance.new membuat pembuatan GUI trial patah
+          ("attempt to call a nil value" tepat setelah ScreenGui #1 tercipta),
+          karena VM Luraph membaca return asli / argumen dengan cara yang
+          berubah setelah di-hook. v2 hanya memantau secara pasif via
+          polling Heartbeat (WalkSpeed/JumpPower) + log koneksi.
+      3) TIDAK menulis ke getgenv()/_G (readonly di executor ini).
          Semua state disimpan di local closure. Log ditulis ke MC_TRIAL_AUDIT/ .
     Cara pakai: jalankan SEKALI per sesi (sesi fresh, tutup buka Roblox+executor).
+    v2: tanpa hookfunction sama sekali. Error trial ditangkap xpcall+traceback.
 ]=]--
 
 local TRIAL_URL = "https://raw.githubusercontent.com/MotionCoreOfficial/MotionCore-Loader/refs/heads/main/trial.lua"
@@ -42,50 +43,6 @@ local function flushLog()
         -- kosongkan buffer setelah sukses agar tidak menumpuk
         logLines = {}
     end
-end
-
--- ---------- hook pasif: HttpGet / HttpPost (hanya URL) ----------
-local function hookHttp()
-    local ok, err = pcall(function()
-        local httpget = game.HttpGet
-        local httppost = game.HttpPost
-        if type(httpget) == "function" and hookfunction then
-            local origGet = hookfunction(httpget, function(self, url, ...)
-                counters.http = counters.http + 1
-                log("HttpGet #" .. counters.http .. " url=" .. tostring(url))
-                return origGet(self, url, ...)
-            end)
-            log("HttpGet hooked OK")
-        end
-        if type(httppost) == "function" and hookfunction then
-            local origPost = hookfunction(httppost, function(self, url, body, ...)
-                counters.http = counters.http + 1
-                -- jangan log body mentah (bisa berisi key/HWID); log panjangnya saja
-                local blen = (type(body) == "string") and #body or -1
-                log("HttpPost #" .. counters.http .. " url=" .. tostring(url) .. " bodyLen=" .. blen)
-                return origPost(self, url, body, ...)
-            end)
-            log("HttpPost hooked OK")
-        end
-    end)
-    if not ok then log("hook Http gagal: " .. tostring(err)) end
-end
-
--- ---------- hook pasif: Instance.new (hanya nama class) ----------
-local function hookInstance()
-    local ok, err = pcall(function()
-        if type(Instance.new) == "function" and hookfunction then
-            local origNew = hookfunction(Instance.new, function(class, ...)
-                counters.inst = counters.inst + 1
-                if counters.inst <= 200 then
-                    log("Instance.new #" .. counters.inst .. " class=" .. tostring(class))
-                end
-                return origNew(class, ...)
-            end)
-            log("Instance.new hooked OK")
-        end
-    end)
-    if not ok then log("hook Instance gagal: " .. tostring(err)) end
 end
 
 -- ---------- monitor Humanoid (polling ringan, tanpa hookfunction) ----------
@@ -133,10 +90,8 @@ local function startMonitor()
     if not ok then log("monitor gagal: " .. tostring(err)) end
 end
 
--- ---------- jalankan trial ASLI (tanpa hook loadstring/buffer) ----------
+-- ---------- jalankan trial ASLI (tanpa hook apa pun) ----------
 log("Memuat trial.lua asli dari " .. TRIAL_URL)
-hookHttp()
-hookInstance()
 startMonitor()
 
 local okSrc, src = pcall(function() return game:HttpGet(TRIAL_URL, true) end)
@@ -154,17 +109,18 @@ if type(fn) ~= "function" then
     return
 end
 
-local okRun, runErr = pcall(fn)
+local okRun, runErr = xpcall(fn, function(e)
+    local tb = (debug and debug.traceback) and debug.traceback(tostring(e), 2) or tostring(e)
+    return tb
+end)
 log("trial selesai ok=" .. tostring(okRun) .. (okRun and "" or (" err=" .. tostring(runErr))))
-log(string.format("counters: http=%d instance=%d speedChange=%d", counters.http, counters.inst, counters.speedChange))
+log(string.format("counters: walkspeedChanges=%d (tanpa hook Http/Instance)", counters.speedChange))
 flushLog()
 
 -- simpan ringkasan sesi
 pcall(function()
     writefile(FOLDER .. "/session_summary.txt",
         "trial_bytes=" .. #src .. "\n" ..
-        "http_calls=" .. counters.http .. "\n" ..
-        "instance_new_calls=" .. counters.inst .. "\n" ..
         "walkspeed_changes=" .. counters.speedChange .. "\n" ..
         "elapsed_sec=" .. tostring(math.floor(os.clock() - startClock)) .. "\n")
 end)
