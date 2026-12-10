@@ -1,24 +1,21 @@
 -- ============================================================
--- MOTION CORE - RUNTIME CAPTURE v3 (audit oleh pemilik script)
--- Anti-rekursi: guard flag + upvalue asli + dedupe chunk identik.
--- Hook via hookfunction. Dump ke folder MC_DUMP2/
+-- MOTION CORE - RUNTIME CAPTURE v4 (audit oleh pemilik script)
+-- Fix vs v3:
+--   - TIDAK ADA assignment ke getgenv() (readonly di executor ini)
+--   - Original function diambil dari RETURN VALUE hookfunction
+--   - Guard anti-rekursi di-reset lewat pcall (tidak nyangkut saat error)
+-- Dump ke folder MC_DUMP4/
+-- Jalankan SEKALI saja per sesi.
 -- ============================================================
 
 local TRIAL_URL = "https://raw.githubusercontent.com/MotionCoreOfficial/MotionCore-Loader/refs/heads/main/trial.lua"
-local FOLDER = "MC_DUMP2"
-
-local env = (getgenv and getgenv()) or _G
-if env.MC_DUMP3_ACTIVE then
-    print("[MC-DUMP3] v3 sudah aktif di sesi ini, jalankan ulang trial secara manual")
-    return
-end
-env.MC_DUMP3_ACTIVE = true
+local FOLDER = "MC_DUMP4"
+local V = "[MC-DUMP4]"
 
 pcall(function()
     if makefolder and not (isfolder and isfolder(FOLDER)) then makefolder(FOLDER) end
 end)
 
--- Hash sederhana untuk menolak chunk identik (trial.lua ke-load berulang tak masalah)
 local function hashStr(s)
     local h = 5381
     for i = 1, #s do
@@ -29,13 +26,13 @@ end
 
 local seen = {}
 local counter = 0
-local inHook = false  -- guard anti-rekursi mutlak
+local inHook = false
 
 local function saveOnce(tag, content, ext)
     if type(content) ~= "string" then return end
     local key = tag .. ":" .. hashStr(content)
     if seen[key] then
-        print("[MC-DUMP3] skip duplikat " .. tag .. " (" .. #content .. " bytes)")
+        print(V .. " skip duplikat " .. tag .. " (" .. #content .. " bytes)")
         return
     end
     seen[key] = true
@@ -43,9 +40,9 @@ local function saveOnce(tag, content, ext)
     local name = string.format("%s/%s_%03d.%s", FOLDER, tag, counter, ext or "txt")
     local ok, err = pcall(function() writefile(name, content) end)
     if ok then
-        print(string.format("[MC-DUMP3] saved %s (%d bytes)", name, #content))
+        print(string.format("%s saved %s (%d bytes)", V, name, #content))
     else
-        print("[MC-DUMP3] writefile gagal: " .. tostring(err))
+        print(V .. " writefile gagal: " .. tostring(err))
     end
 end
 
@@ -60,126 +57,117 @@ end
 local function describeArg(i, a)
     local t = type(a)
     if t == "string" then
-        print(string.format("[MC-DUMP3]   arg%d string len=%d head=%q", i, #a, string.sub(a, 1, 60)))
+        print(string.format("%s   arg%d string len=%d head=%q", V, i, #a, string.sub(a, 1, 60)))
         if #a > 0 then saveOnce("call_arg_string", a, "txt") end
     elseif t == "buffer" then
         local s = bufferToString(a)
-        print(string.format("[MC-DUMP3]   arg%d buffer len=%s", i, s and tostring(#s) or "?"))
+        print(string.format("%s   arg%d buffer len=%s", V, i, s and tostring(#s) or "?"))
         if s then saveOnce("call_arg_buffer", s, "bin") end
     elseif t == "table" then
         local n = 0
         for _ in pairs(a) do n = n + 1 end
-        print(string.format("[MC-DUMP3]   arg%d table keys=%d", i, n))
+        print(string.format("%s   arg%d table keys=%d", V, i, n))
     else
-        print(string.format("[MC-DUMP3]   arg%d type=%s value=%s", i, t, tostring(a)))
+        print(string.format("%s   arg%d type=%s value=%s", V, i, t, tostring(a)))
     end
 end
 
-local alive = {}
-local function wrapReturned(fn, tag)
-    if type(fn) ~= "function" then return fn end
-    local wrapped = function(...)
-        if inHook then return fn(...) end
+local function wrapReturned(origFn, tag)
+    if type(origFn) ~= "function" then return origFn end
+    return function(...)
+        if inHook then return origFn(...) end
         inHook = true
-        local args = {...}
-        print(string.format("[MC-DUMP3] fungsi hasil %s dipanggil, %d argumen:", tag, #args))
-        for i = 1, #args do describeArg(i, args[i]) end
+        local ok, r1, r2, r3 = pcall(function(...)
+            local args = {...}
+            print(string.format("%s fungsi hasil %s dipanggil, %d argumen:", V, tag, #args))
+            for i = 1, #args do describeArg(i, args[i]) end
+            return origFn(...)
+        end, ...)
         inHook = false
-        return fn(...)
+        if ok then return r1, r2, r3 end
+        error(r1, 0)
     end
-    alive[#alive + 1] = wrapped
-    return wrapped
 end
 
-local function makeHook(name, original, storeOriginal)
-    if type(original) ~= "function" then
-        print("[MC-DUMP3] " .. name .. " tidak ditemukan, hook dilewati")
-        return
+local function installHook(name, targetFn)
+    if type(targetFn) ~= "function" then
+        print(V .. " " .. name .. " tidak ditemukan, dilewati")
+        return nil
     end
-    -- Simpan fungsi ASLI sebagai satu-satunya jalur eksekusi.
-    storeOriginal(original)
+    if type(hookfunction) ~= "function" then
+        print(V .. " hookfunction tidak tersedia, " .. name .. " tidak di-hook")
+        return targetFn
+    end
+    local origFn
     local replacement = function(chunk, ...)
-        if inHook then return original(chunk, ...) end
+        if inHook or origFn == nil then return targetFn(chunk, ...) end
         inHook = true
-        if type(chunk) == "string" then
-            print(string.format("[MC-DUMP3] %s() string %d bytes", name, #chunk))
-            saveOnce(name .. "_chunk", chunk, "lua.txt")
-        elseif chunk ~= nil and buffer then
-            local s = bufferToString(chunk)
-            if s then
-                print(string.format("[MC-DUMP3] %s() buffer %d bytes", name, #s))
-                saveOnce(name .. "_chunk", s, "bin")
+        local ok, fn, err2 = pcall(function()
+            if type(chunk) == "string" then
+                print(string.format("%s %s() string %d bytes", V, name, #chunk))
+                saveOnce(name .. "_chunk", chunk, "lua.txt")
+            elseif chunk ~= nil and buffer then
+                local s = bufferToString(chunk)
+                if s then
+                    print(string.format("%s %s() buffer %d bytes", V, name, #s))
+                    saveOnce(name .. "_chunk", s, "bin")
+                else
+                    print(string.format("%s %s() arg type=%s", V, name, type(chunk)))
+                end
             else
-                print(string.format("[MC-DUMP3] %s() arg type=%s", name, type(chunk)))
+                print(string.format("%s %s() arg type=%s", V, name, type(chunk)))
             end
-        else
-            print(string.format("[MC-DUMP3] %s() arg type=%s", name, type(chunk)))
-        end
+            return origFn(chunk, ...)
+        end)
         inHook = false
-        return wrapReturned(original(chunk, ...), name)
+        if not ok then error(fn, 0) end
+        return wrapReturned(fn, name), err2
     end
-    alive[#alive + 1] = replacement
-    if hookfunction then
-        local ok, err = pcall(hookfunction, original, replacement)
-        print("[MC-DUMP3] " .. name .. " hookfunction: " .. (ok and "OK" or ("GAGAL " .. tostring(err))))
-    else
-        print("[MC-DUMP3] hookfunction tidak ada, " .. name .. " tidak di-hook")
+    local ok, ret = pcall(hookfunction, targetFn, replacement)
+    if not ok then
+        print(V .. " " .. name .. " hookfunction GAGAL: " .. tostring(ret))
+        return targetFn
     end
+    origFn = (type(ret) == "function") and ret or targetFn
+    print(V .. " " .. name .. " hooked (hookfunction)")
+    return origFn
 end
 
-local origLoadstring, origLoad, origFromString
-makeHook("loadstring", env.loadstring, function(f) origLoadstring = f end)
-makeHook("load", env.load, function(f) origLoad = f end)
-if buffer and buffer.fromstring then
-    -- buffer.fromstring: hanya catat ukuran, jangan simpan isi (terlalu berisik bila dipanggil berulang)
+local realLoadstring = installHook("loadstring", loadstring)
+local realLoad = installHook("load", load)
+
+if buffer and type(buffer.fromstring) == "function" and type(hookfunction) == "function" then
     local origBFS = buffer.fromstring
-    origFromString = origBFS
     local replBFS = function(s)
         if not inHook and type(s) == "string" then
             inHook = true
-            print(string.format("[MC-DUMP3] buffer.fromstring() string %d bytes", #s))
-            saveOnce("buffer_fromstring", s, "txt")
+            pcall(function()
+                print(string.format("%s buffer.fromstring() string %d bytes", V, #s))
+                saveOnce("buffer_fromstring", s, "txt")
+            end)
             inHook = false
         end
         return origBFS(s)
     end
-    alive[#alive + 1] = replBFS
-    if hookfunction then
-        local ok, err = pcall(hookfunction, origBFS, replBFS)
-        print("[MC-DUMP3] buffer.fromstring hookfunction: " .. (ok and "OK" or ("GAGAL " .. tostring(err))))
-    end
+    local okB, retB = pcall(hookfunction, origBFS, replBFS)
+    print(V .. " buffer.fromstring hookfunction: " .. (okB and "OK" or ("GAGAL " .. tostring(retB))))
 end
 
-env.MC_DUMP3_ALIVE = alive
-print("[MC-DUMP3] Hook v3 siap (guard + dedupe aktif). Menjalankan trial.lua ...")
+print(V .. " Hook v4 siap. Menjalankan trial.lua ...")
 
-local srcFn = env.HttpGet and function() return env.HttpGet(game, TRIAL_URL, true) end
-local src
-if srcFn then
-    local ok, res = pcall(srcFn)
-    src = ok and res or nil
-end
-if type(src) ~= "string" then
-    local ok, res = pcall(function() return game:HttpGet(TRIAL_URL, true) end)
-    src = ok and res or nil
-end
-if type(src) ~= "string" then
-    print("[MC-DUMP3] GAGAL mengunduh trial.lua")
+local okDl, src = pcall(function() return game:HttpGet(TRIAL_URL, true) end)
+if not okDl or type(src) ~= "string" then
+    print(V .. " GAGAL mengunduh trial.lua: " .. tostring(src))
     return
 end
-print(string.format("[MC-DUMP3] trial.lua: %d bytes", #src))
+print(string.format("%s trial.lua: %d bytes", V, #src))
 
--- Pakai fungsi ASLI tersimpan, bukan yang ter-hook, agar tidak tercatat ganda.
-local fn, err
-if origLoadstring then
-    fn, err = origLoadstring(src, "trial")
-else
-    fn, err = loadstring(src, "trial")
-end
+local useLoad = realLoadstring or loadstring
+local fn, err = useLoad(src, "trial")
 if fn then
     local ok, res = pcall(fn)
-    print("[MC-DUMP3] trial selesai ok=", ok, " result=", tostring(res))
+    print(V .. " trial selesai ok=", ok, " result=", tostring(res))
 else
-    print("[MC-DUMP3] load asli gagal: " .. tostring(err))
+    print(V .. " load asli gagal: " .. tostring(err))
 end
-print("[MC-DUMP3] Selesai. Kirim log ini + folder " .. FOLDER .. "/")
+print(V .. " Selesai. Kirim log ini + folder " .. FOLDER .. "/")
