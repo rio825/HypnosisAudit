@@ -1,16 +1,15 @@
 -- ============================================================
 -- MOTION CORE - RUNTIME CAPTURE (audit oleh pemilik script)
--- Pasang hook DULU, lalu script utama dijalankan.
--- Semua chunk/argumen yang lewat loadstring/load disimpan ke
--- folder workspace: MotionCoreDump/
+-- Hook loadstring/load/buffer.fromstring memakai hookfunction
+-- (bukan menulis ke tabel global yang readonly).
+-- Hasil dump disimpan ke workspace: MotionCoreDump/
 -- ============================================================
 
-local AUTO_RUN = true  -- set false jika mau jalankan trial.lua manual
+local AUTO_RUN = true
 local TRIAL_URL = "https://raw.githubusercontent.com/MotionCoreOfficial/MotionCore-Loader/refs/heads/main/trial.lua"
 local FOLDER = "MotionCoreDump"
 
 local env = (getgenv and getgenv()) or _G
-
 if env.MC_DUMP_ACTIVE then
     print("[MC-DUMP] Hook sudah terpasang, tidak dipasang ulang")
 else
@@ -23,17 +22,13 @@ else
     end)
 
     local counter = 0
-    local function nextName(tag, ext)
-        counter = counter + 1
-        return string.format("%s/%s_%03d.%s", FOLDER, tag, counter, ext or "txt")
-    end
+    local alive = { value = true }  -- anchor supaya upvalue tidak ter-GC
 
     local function saveString(tag, content, ext)
         if type(content) ~= "string" then return end
-        local name = nextName(tag, ext)
-        local ok, err = pcall(function()
-            writefile(name, content)
-        end)
+        counter = counter + 1
+        local name = string.format("%s/%s_%03d.%s", FOLDER, tag, counter, ext or "txt")
+        local ok, err = pcall(function() writefile(name, content) end)
         if ok then
             print(string.format("[MC-DUMP] saved %s (%d bytes)", name, #content))
         else
@@ -56,9 +51,7 @@ else
         elseif t == "buffer" then
             local s = bufferToString(a)
             print(string.format("[MC-DUMP]   arg%d buffer len=%s", i, s and tostring(#s) or "?"))
-            if s then
-                saveString("call_arg_buffer", s, "bin")
-            end
+            if s then saveString("call_arg_buffer", s, "bin") end
         elseif t == "table" then
             local n = 0
             for _ in pairs(a) do n = n + 1 end
@@ -68,33 +61,32 @@ else
         end
     end
 
-    -- Bungkus fungsi hasil load/loadstring agar argumen pemanggilannya tercatat.
-    -- Stub Luraph memanggil fungsi hasil load dengan sebuah buffer -> buffer itulah
-    -- bytecode yang diumpankan ke VM.
+    -- Bungkus fungsi hasil load agar argumen pemanggilannya tercatat.
+    -- Stub Luraph memanggil: load(buffer, "Luraph V14.9") lalu memanggil
+    -- hasilnya dengan buffer. Buffer tersebut = bytecode untuk VM.
     local function wrapReturned(fn, tag)
         if type(fn) ~= "function" then return fn end
-        return function(...)
+        local wrapped = function(...)
             local args = {...}
             print(string.format("[MC-DUMP] fungsi hasil %s dipanggil dengan %d argumen:", tag, #args))
-            for i = 1, #args do
-                describeArg(i, args[i])
-            end
+            for i = 1, #args do describeArg(i, args[i]) end
             return fn(...)
         end
+        alive[#alive + 1] = wrapped
+        return wrapped
     end
 
-    local function wrapLoader(name, original)
-        if type(original) ~= "function" then return original end
-        return function(chunk, ...)
-            local tag = name
+    local function makeHook(name, original)
+        if type(original) ~= "function" then return end
+        local replacement = function(chunk, ...)
             if type(chunk) == "string" then
                 print(string.format("[MC-DUMP] %s() menerima string %d bytes", name, #chunk))
-                saveString(tag .. "_chunk", chunk, "lua.txt")
+                saveString(name .. "_chunk", chunk, "lua.txt")
             elseif chunk ~= nil and buffer then
                 local s = bufferToString(chunk)
                 if s then
                     print(string.format("[MC-DUMP] %s() menerima buffer %d bytes", name, #s))
-                    saveString(tag .. "_chunk", s, "bin")
+                    saveString(name .. "_chunk", s, "bin")
                 else
                     print(string.format("[MC-DUMP] %s() menerima argumen type=%s", name, type(chunk)))
                 end
@@ -104,32 +96,36 @@ else
             local fn = original(chunk, ...)
             return wrapReturned(fn, name)
         end
+        if hookfunction then
+            local ok, err = pcall(hookfunction, original, replacement)
+            if ok then
+                print("[MC-DUMP] " .. name .. " hooked via hookfunction")
+                return
+            else
+                print("[MC-DUMP] hookfunction(" .. name .. ") gagal: " .. tostring(err))
+            end
+        end
+        -- Fallback: setreadonly lalu tulis (hanya jika hookfunction tidak ada)
+        if setreadonly then pcall(setreadonly, env, false) end
+        local ok, err = pcall(function() env[name] = replacement end)
+        if setreadonly then pcall(setreadonly, env, true) end
+        if ok then
+            print("[MC-DUMP] " .. name .. " hooked via table write (fallback)")
+        else
+            print("[MC-DUMP] GAGAL hook " .. name .. ": " .. tostring(err))
+        end
     end
 
-    if env.loadstring then
-        env.loadstring = wrapLoader("loadstring", env.loadstring)
-        print("[MC-DUMP] loadstring hooked")
-    end
-    if env.load then
-        env.load = wrapLoader("load", env.load)
-        print("[MC-DUMP] load hooked")
-    end
+    makeHook("loadstring", env.loadstring)
+    makeHook("load", env.load)
 
-    -- Tangkap juga buffer yang dibuat dari string oleh stub (konteks tambahan)
     if buffer and buffer.fromstring and not env.MC_BUFFER_HOOKED then
         env.MC_BUFFER_HOOKED = true
-        local oldFromString = buffer.fromstring
-        buffer.fromstring = function(s)
-            if type(s) == "string" then
-                print(string.format("[MC-DUMP] buffer.fromstring menerima string %d bytes", #s))
-                saveString("buffer_fromstring", s, "txt")
-            end
-            return oldFromString(s)
-        end
-        print("[MC-DUMP] buffer.fromstring hooked")
+        makeHook("buffer.fromstring", buffer.fromstring)
     end
 
-    print("[MC-DUMP] Hook siap. Jalankan script utama sekarang.")
+    print("[MC-DUMP] Hook siap.")
+    env.MC_DUMP_ALIVE = alive
 end
 
 if AUTO_RUN then
