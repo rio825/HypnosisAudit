@@ -1,25 +1,27 @@
 --[=[
-    MOTION CORE - TRIAL AUDIT LAUNCHER v3 (continuous passive monitor)
+    MOTION CORE - TRIAL AUDIT LAUNCHER v4 (continuous passive monitor, anti-spam)
     Pemilik script / audit internal.
 
-    Tujuan:
-      1) Menjalankan trial.lua ASLI persis, tanpa modifikasi payload.
-      2) TANPA hookfunction sama sekali:
-         - tidak me-hook loadstring/load/buffer.fromstring (stack overflow)
-         - tidak me-hook Instance.new/HttpGet/HttpPost (bikin GUI trial
-           "attempt to call a nil value" tepat setelah ScreenGui #1)
-      3) Tidak menulis ke getgenv()/_G (readonly). State di local closure.
-      4) Monitor pasif CONTINUOUS (berbeda dari v2 yang snapshot 8 detik):
-         Heartbeat polling mencatat WalkSpeed/JumpPower, mati/hidup,
-         Jumping, gerak RootPart (jarak tempuh + teleport), MoveDirection,
-         dan ScreenGui baru di PlayerGui. Log + summary ditulis berkala
-         ke MC_TRIAL_AUDIT/ selama sesi jalan, bukan sekali di awal.
+    Bedanya dari v3 (berdasarkan log run 21:09):
+      1) Log "Jumping" diberi COUNTER + cooldown 10 dtk. Di v3, state
+         Jumping<->Freefall flicker tiap frame saat Auto Walk meloncat,
+         menghasilkan ~10 baris/detik. Sekarang: satu baris pertama,
+         lalu ringkasan "Jumping xN" tiap 10 dtk.
+      2) Scan GUI juga di CoreGui + gethui() (bukan hanya PlayerGui).
+         GUI MotionCore tidak terlihat di PlayerGui pada run v3
+         (18 ScreenGui yang terlihat semuanya GUI bawaan game).
+      3) Penanda instance: file MC_TRIAL_AUDIT/active_instance.txt berisi
+         token + waktu mulai. Instance lama (v3/v2 dari sesi sebelumnya
+         yang masih hidup di proses executor yang sama) membaca file ini
+         tiap tick dan mematikan monitornya sendiri bila token berubah.
+         Cara berhenti manual: tulis "STOP" ke file itu.
+      4) max_walkspeed diperbarui juga saat baseline pertama teramati.
 
-    Cara pakai: sesi fresh (tutup total Roblox+executor), jalankan SEKALI:
-    loadstring(game:HttpGet("https://raw.githubusercontent.com/rio825/HypnosisAudit/refs/heads/main/motioncore_trial_audit.lua", true))()
+    Tetap TANPA hookfunction sama sekali, tanpa tulis ke getgenv()/_G.
+    Jalankan SEKALI per sesi (sesi fresh: tutup total Roblox+executor).
 ]=]--
 
-local VERSION = "v3-continuous"
+local VERSION = "v4-continuous"
 local TRIAL_URL = "https://raw.githubusercontent.com/MotionCoreOfficial/MotionCore-Loader/refs/heads/main/trial.lua"
 local FOLDER = "MC_TRIAL_AUDIT"
 local V = "[MC-TRIAL-AUDIT]"
@@ -28,7 +30,7 @@ local startClock = os.clock()
 local function elapsed() return math.floor(os.clock() - startClock) end
 
 local counters = {
-    speedChange = 0, jumpChange = 0, deaths = 0,
+    speedChange = 0, jumpChange = 0, jumpEvents = 0, deaths = 0,
     teleports = 0, distance = 0.0, samples = 0,
     maxSpeed = 0, guiSeen = 0,
 }
@@ -37,12 +39,25 @@ pcall(function()
     if makefolder and not (isfolder and isfolder(FOLDER)) then makefolder(FOLDER) end
 end)
 
+-- ---------- penanda instance aktif (auto-stop instance lama) ----------
+local myToken = tostring(math.floor(os.clock() * 1000)) .. "-" .. tostring(math.random(100000, 999999))
+local ACTIVE_FILE = FOLDER .. "/active_instance.txt"
+pcall(function() writefile(ACTIVE_FILE, myToken) end)
+
+local function stillMine()
+    local ok, txt = pcall(function() return readfile(ACTIVE_FILE) end)
+    if not ok or type(txt) ~= "string" then return true end
+    txt = txt:gsub("%s+", "")
+    if txt == "STOP" then return false end
+    return txt == myToken
+end
+
 -- ---------- log kumulatif + flush berkala ----------
 local allLines = {}
 local dirty = false
 local lastFlush = -10
+local writeSummarySono = nil
 
-local writeSummarySono = nil -- forward (diisi di bawah, dipakai flushLog)
 local function flushLog(force)
     if not dirty and not force then return end
     local now = os.clock()
@@ -69,9 +84,11 @@ function writeSummarySono()
     pcall(function()
         writefile(FOLDER .. "/session_summary.txt",
             "version=" .. VERSION .. "\n" ..
+            "token=" .. myToken .. "\n" ..
             "elapsed_sec=" .. elapsed() .. "\n" ..
             "walkspeed_changes=" .. counters.speedChange .. "\n" ..
             "jump_changes=" .. counters.jumpChange .. "\n" ..
+            "jump_events=" .. counters.jumpEvents .. "\n" ..
             "deaths=" .. counters.deaths .. "\n" ..
             "teleports=" .. counters.teleports .. "\n" ..
             "distance_studs=" .. string.format("%.1f", counters.distance) .. "\n" ..
@@ -87,6 +104,7 @@ local lastSpeed, lastJump = nil, nil
 local wasDead, wasJumping, wasMoving = false, false, false
 local lastPos = nil
 local lastSampleAt = -10
+local lastJumpLogAt = -100
 local seenGui = {}
 
 local function getLP()
@@ -94,15 +112,27 @@ local function getLP()
     return ok and lp or nil
 end
 
-local function scanGui(lp)
-    local pg = lp and lp:FindFirstChildOfClass("PlayerGui")
-    if not pg then return end
-    for _, gui in ipairs(pg:GetChildren()) do
-        if gui:IsA("ScreenGui") and not seenGui[gui.Name] then
-            seenGui[gui.Name] = true
+local function scanContainer(container, label)
+    if not container then return end
+    local ok, children = pcall(function() return container:GetChildren() end)
+    if not ok or not children then return end
+    for _, gui in ipairs(children) do
+        local isGui = false
+        pcall(function() isGui = gui:IsA("ScreenGui") or gui:IsA("BillboardGui") end)
+        if isGui and not seenGui[gui:GetDebugId()] then
+            seenGui[gui:GetDebugId()] = true
             counters.guiSeen = counters.guiSeen + 1
-            log("ScreenGui muncul: " .. gui.Name)
+            log("GUI muncul [" .. label .. "]: " .. gui.Name .. " (" .. gui.ClassName .. ")")
         end
+    end
+end
+
+local function scanGui(lp)
+    scanContainer(lp and lp:FindFirstChildOfClass("PlayerGui"), "PlayerGui")
+    scanContainer(game:GetService("CoreGui"), "CoreGui")
+    if gethui then
+        local ok, hui = pcall(gethui)
+        if ok then scanContainer(hui, "gethui") end
     end
 end
 
@@ -119,11 +149,17 @@ local function startMonitor()
             return ch and ch:FindFirstChild("HumanoidRootPart")
         end
         local hum = getHum()
-        if hum then lastSpeed, lastJump = hum.WalkSpeed, hum.JumpPower end
+        if hum then
+            lastSpeed, lastJump = hum.WalkSpeed, hum.JumpPower
+            if hum.WalkSpeed > counters.maxSpeed then counters.maxSpeed = hum.WalkSpeed end
+        end
         lp.CharacterAdded:Connect(function()
             task.wait(0.5)
             local h2 = getHum()
-            if h2 then lastSpeed, lastJump = h2.WalkSpeed, h2.JumpPower end
+            if h2 then
+                lastSpeed, lastJump = h2.WalkSpeed, h2.JumpPower
+                if h2.WalkSpeed > counters.maxSpeed then counters.maxSpeed = h2.WalkSpeed end
+            end
             lastPos, wasDead, wasJumping, wasMoving = nil, false, false, false
             log("CharacterAdded -> monitor Humanoid baru; WalkSpeed=" .. tostring(lastSpeed))
             scanGui(lp)
@@ -133,7 +169,10 @@ local function startMonitor()
             local h = getHum()
             if not h then return end
             counters.samples = counters.samples + 1
-            if lastSpeed == nil then lastSpeed = h.WalkSpeed end
+            if lastSpeed == nil then
+                lastSpeed = h.WalkSpeed
+                if h.WalkSpeed > counters.maxSpeed then counters.maxSpeed = h.WalkSpeed end
+            end
             if lastJump == nil then lastJump = h.JumpPower end
             if h.WalkSpeed ~= lastSpeed then
                 counters.speedChange = counters.speedChange + 1
@@ -157,7 +196,14 @@ local function startMonitor()
             local st = nil
             pcall(function() st = h:GetState() end)
             local jumpingNow = (st == Enum.HumanoidStateType.Jumping)
-            if jumpingNow and not wasJumping then log("Humanoid Jumping") end
+            if jumpingNow and not wasJumping then
+                counters.jumpEvents = counters.jumpEvents + 1
+                local now = os.clock()
+                if now - lastJumpLogAt >= 10 then
+                    log("Humanoid Jumping (events=" .. counters.jumpEvents .. ")")
+                    lastJumpLogAt = now
+                end
+            end
             wasJumping = jumpingNow
             local movingNow = false
             pcall(function() movingNow = h.MoveDirection.Magnitude > 0.1 end)
@@ -191,13 +237,20 @@ local function startMonitor()
     if not ok then log("monitor gagal: " .. tostring(err)) end
 end
 
+-- tick 30 dtk: bukti hidup + cek token instance (mati otomatis bila digantikan)
 task.spawn(function()
     while monitorOn do
         task.wait(30)
-        if monitorOn then
-            log(string.format("tick elapsed=%ds speedChanges=%d maxSpeed=%s distance=%.1f teleports=%d gui=%d", elapsed(), counters.speedChange, tostring(counters.maxSpeed), counters.distance, counters.teleports, counters.guiSeen))
-            flushLog(true)
+        if not monitorOn then break end
+        if not stillMine() then
+            monitorOn = false
+            print(V .. " [" .. elapsed() .. "] instance lama berhenti (token digantikan / STOP)")
+            break
         end
+        log(string.format("tick elapsed=%ds speedChanges=%d maxSpeed=%s jumps=%d distance=%.1f teleports=%d gui=%d",
+            elapsed(), counters.speedChange, tostring(counters.maxSpeed),
+            counters.jumpEvents, counters.distance, counters.teleports, counters.guiSeen))
+        flushLog(true)
     end
 end)
 
@@ -225,12 +278,14 @@ local okRun, runErr = xpcall(fn, function(e)
     return tb
 end)
 log("trial selesai ok=" .. tostring(okRun) .. (okRun and "" or (" err=" .. tostring(runErr))))
-log(string.format("counters awal: walkspeedChanges=%d gui=%d (monitor lanjut pasif)", counters.speedChange, counters.guiSeen))
+log(string.format("counters awal: walkspeedChanges=%d gui=%d (monitor lanjut pasif)",
+    counters.speedChange, counters.guiSeen))
 flushLog(true)
 log("Audit launcher " .. VERSION .. " aktif. Pantau MC_TRIAL_AUDIT/audit_log.txt")
 
 return {
     version = VERSION,
+    token = myToken,
     flush = function() flushLog(true) end,
     stopMonitor = function() monitorOn = false; log("monitor dimatikan via API") end,
     startMonitor = function() monitorOn = true; log("monitor diaktifkan via API") end,
