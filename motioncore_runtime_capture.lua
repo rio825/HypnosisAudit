@@ -103,6 +103,8 @@ local function installHook(name, targetFn)
         if inHook or origFn == nil then return targetFn(chunk, ...) end
         inHook = true
         local ok, fn, err2 = pcall(function()
+            local rest = {...}
+            local restN = select("#", ...)
             if type(chunk) == "string" then
                 print(string.format("%s %s() string %d bytes", V, name, #chunk))
                 saveOnce(name .. "_chunk", chunk, "lua.txt")
@@ -117,7 +119,7 @@ local function installHook(name, targetFn)
             else
                 print(string.format("%s %s() arg type=%s", V, name, type(chunk)))
             end
-            return origFn(chunk, ...)
+            return origFn(chunk, table.unpack(rest, 1, restN))
         end)
         inHook = false
         if not ok then error(fn, 0) end
